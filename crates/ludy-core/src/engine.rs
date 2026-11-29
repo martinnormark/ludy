@@ -100,6 +100,48 @@ fn lock_journal(journal: &std::path::Path, drive: &str) -> Result<std::fs::File>
     Ok(file)
 }
 
+/// Whether a running Ludy process has the drive with this journal open.
+/// Nothing is created: a drive that was never opened has no lock file.
+fn journal_is_held(journal: &std::path::Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(file) = std::fs::File::open(journal.with_extension("lock")) else { return false };
+    // SAFETY: `flock` on a descriptor this function owns. If the lock is
+    // granted it goes again when `file` is dropped, before anything opens the drive.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+}
+
+/// What to do at start with the Ludy mounts found under the mount root.
+#[derive(Debug, Default, PartialEq)]
+struct Leftovers {
+    /// No running process serves these: unmount them.
+    dead: Vec<PathBuf>,
+    /// Mounts of drives this keystore has no key for, so nothing here says
+    /// whether a process serves them. Left alone.
+    unknown: Vec<PathBuf>,
+}
+
+/// Sort the mounts under the mount root. A mount is served by a process
+/// that has its drive open, and that process holds the drive's journal lock
+/// from before the mount appears until after it is gone. So a mount whose
+/// lock is held is somebody's live mount (the app's, or `ludy mount`'s) and
+/// is not listed at all; one whose lock is free was left by a process that died.
+/// `journal_of` gives the journal of the drive with that name, if this
+/// keystore knows it. The lock is looked for in this process's own journal
+/// folder: a process with another `LUDY_HOME` and a key under the same name
+/// holds its lock elsewhere, and its mount would be taken for a leftover.
+fn sort_leftovers(mounts: &[mount::MountEntry], journal_of: impl Fn(&str) -> Option<PathBuf>) -> Leftovers {
+    let mut out = Leftovers::default();
+    for m in mounts {
+        let journal = m.on.file_name().and_then(|n| n.to_str()).and_then(&journal_of);
+        match journal {
+            Some(journal) if journal_is_held(&journal) => {}
+            Some(_) => out.dead.push(m.on.clone()),
+            None => out.unknown.push(m.on.clone()),
+        }
+    }
+    out
+}
+
 /// A drive this Mac holds the key of, on the server it is talking to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DriveInfo {
@@ -184,13 +226,24 @@ impl Engine {
             cfg,
         });
         // Mounts left behind by a run that crashed have no server any more.
-        let stale = mount::ludy_mounts(&inner.cfg.mount_root);
-        if !stale.is_empty() {
-            let names: Vec<String> = stale.iter().map(|m| m.on.display().to_string()).collect();
-            inner.set_notice(format!("Cleaning up {} stale mount(s): {}", stale.len(), names.join(", ")));
+        // Another Ludy process's live mounts are not ours to touch.
+        let found = mount::ludy_mounts(&inner.cfg.mount_root);
+        let left = sort_leftovers(&found, |name| inner.keystore.get(name).map(|d| inner.cfg.journal_dir.join(d.keys.drive)));
+        let paths = |list: &[PathBuf]| list.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+        let mut notice = Vec::new();
+        if !left.dead.is_empty() {
+            notice.push(format!("Cleaning up {} stale mount(s): {}", left.dead.len(), paths(&left.dead)));
+        }
+        if !left.unknown.is_empty() {
+            notice.push(format!("Not touched, because there is no key here for a drive of that name: {}", paths(&left.unknown)));
+        }
+        if !notice.is_empty() {
+            inner.set_notice(notice.join(". "));
+        }
+        if !left.dead.is_empty() {
             rt.spawn(async move {
-                for m in stale {
-                    let _ = mount::detach(&m.on, Duration::from_secs(20)).await;
+                for mountpoint in left.dead {
+                    let _ = mount::detach(&mountpoint, Duration::from_secs(20)).await;
                 }
             });
         }
@@ -659,5 +712,39 @@ impl Inner {
             tick += 1;
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mount::MountEntry;
+
+    fn entry(root: &std::path::Path, drive: &str) -> MountEntry {
+        MountEntry { from: format!("{}:/{drive}", mount::MOUNT_HOST), on: root.join(drive), fstype: "nfs".into() }
+    }
+
+    #[test]
+    fn a_mount_whose_drive_another_engine_has_open_is_not_a_leftover() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::path::Path::new("/mounts");
+        let journal_of = |name: &str| (name != "stranger").then(|| dir.path().join(name));
+        // `live` is open somewhere: its lock is held. `crashed` was open once:
+        // its lock file is there and nobody holds it. `never` has no lock file.
+        let held = lock_journal(&dir.path().join("live"), "live").unwrap();
+        drop(lock_journal(&dir.path().join("crashed"), "crashed").unwrap());
+        let mounts = [entry(root, "live"), entry(root, "crashed"), entry(root, "never"), entry(root, "stranger")];
+
+        let left = sort_leftovers(&mounts, journal_of);
+        assert_eq!(left, Leftovers { dead: vec![root.join("crashed"), root.join("never")], unknown: vec![root.join("stranger")] });
+
+        // Looking must not take the lock away from, or keep it from, anyone.
+        assert!(lock_journal(&dir.path().join("live"), "live").is_err(), "the owner still holds its lock");
+        assert!(lock_journal(&dir.path().join("crashed"), "crashed").is_ok(), "a free lock is free after the look");
+        assert!(!dir.path().join("never.lock").exists(), "looking creates nothing");
+
+        // Once the owner is gone, its mount is a leftover.
+        drop(held);
+        assert_eq!(sort_leftovers(&mounts[..1], journal_of).dead, vec![root.join("live")]);
     }
 }
